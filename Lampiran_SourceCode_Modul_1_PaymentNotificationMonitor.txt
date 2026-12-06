@@ -1,0 +1,160 @@
+/*
+ * ============================================================================
+ * LAMPIRAN SOURCE CODE HAKI (PROGRAM KOMPUTER) - MODUL 1
+ * ============================================================================
+ * Judul Modul        : Intersepsi & Ekstraksi Notifikasi Transaksi Finansial
+ *                      Real-Time Berbasis Android Listener
+ * Nama Berkas        : PaymentNotificationMonitor.kt
+ * Bahasa Pemrograman : Kotlin (Android SDK / API Level 24+)
+ * Afiliasi Penelitian: LP2M Universitas Negeri Makassar (UNM)
+ * Sifat Dokumen      : Lampiran Kode Sumber Penelitian Akademik (Steril Merek)
+ *
+ * PRINSIP KERJA UTAMA MODUL:
+ * 1. Layanan latar belakang (background daemon) mewarisi NotificationListenerService
+ *    pada sistem operasi Android untuk menangkap event notifikasi secara real-time.
+ * 2. Setiap notifikasi yang masuk disaring berdasarkan daftar nama paket aplikasi
+ *    finansial target (TARGET_APPS) agar tidak memproses notifikasi non-finansial.
+ * 3. Teks judul dan isi notifikasi digabungkan, lalu diurai menggunakan mesin
+ *    Regular Expression (Regex) untuk mengekstrak nominal mata uang Rupiah (Rp/IDR)
+ *    menjadi bilangan integer murni.
+ * 4. Tiga digit terakhir dari nominal (amount % 1000) diekstrak sebagai kode unik
+ *    segregasi pos dana (uniqueCode).
+ * 5. Hasil ekstraksi dibungkus dalam struktur JSON dan dikirimkan secara asinkron
+ *    melalui protokol HTTPS POST ke endpoint peladen pusat untuk pembukuan otomatis.
+ * ============================================================================
+ */
+
+package id.ac.unm.research.txmonitor
+
+// --- BAGIAN 1: IMPORT LIBRARY SISTEM ANDROID & UTILITAS ---
+// Mengimpor kelas inti layanan notifikasi Android, objek status notifikasi,
+// pencatat log sistem, pembuat JSON, dan mesin pencocokan pola teks (Regex).
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.util.Log
+import org.json.JSONObject
+import java.util.regex.Pattern
+
+/**
+ * BAGIAN 2: DEKLARASI KELAS LAYANAN INTERSEPSI NOTIFIKASI
+ * Kelas ini berjalan terus-menerus di latar belakang setelah pengguna memberikan
+ * izin khusus BIND_NOTIFICATION_LISTENER_SERVICE pada pengaturan Android.
+ */
+class PaymentNotificationMonitor : NotificationListenerService() {
+
+    // --- BAGIAN 2A: KONSTANTA & DAFTAR APLIKASI TARGET ---
+    // Menyimpan tag logging dan himpunan (Set) nama paket aplikasi finansial
+    // yang diizinkan untuk dipantau notifikasinya.
+    companion object {
+        private const val TAG = "PaymentMonitor"
+        private val TARGET_APPS = setOf(
+            "id.ac.unm.research.merchantdemo",
+            "id.ac.unm.research.walletdemo"
+        )
+    }
+
+    /**
+     * BAGIAN 3: CALLBACK INTERSEPSI NOTIFIKASI MASUK (EVENT-DRIVEN)
+     * Prinsip Kerja:
+     * Dipicu secara otomatis oleh kernel Android setiap kali ada notifikasi baru
+     * yang muncul di bilah status (status bar) perangkat.
+     *
+     * @param sbn Objek StatusBarNotification berisi metadata paket & isi pesan.
+     */
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        super.onNotificationPosted(sbn)
+        if (sbn == null) return
+
+        // Tahap 3.1: Identifikasi nama paket pengirim notifikasi
+        val packageName = sbn.packageName
+
+        // Tahap 3.2: Filter Keamanan — Abaikan notifikasi di luar daftar aplikasi target
+        if (!TARGET_APPS.contains(packageName)) return
+
+        // Tahap 3.3: Ekstraksi teks judul (android.title) dan isi pesan (android.text)
+        val extras = sbn.notification.extras
+        val title = extras.getString("android.title") ?: ""
+        val contentText = extras.getCharSequence("android.text")?.toString() ?: ""
+        val fullMessage = "$title $contentText"
+
+        // Tahap 3.4: Proses penguraian teks menjadi data transaksi terstruktur
+        val extractedData = parseTransactionText(fullMessage)
+
+        // Tahap 3.5: Jika nominal valid ditemukan, kirim data ke peladen pusat
+        if (extractedData != null) {
+            syncToLedgerServer(extractedData, packageName)
+        }
+    }
+
+    /**
+     * BAGIAN 4: MESIN REGEX EKSTRAKSI NOMINAL & KODE UNIK
+     * Prinsip Kerja:
+     * Mencari pola penulisan nominal mata uang (contoh: "Rp 50.123" atau "IDR 100,500")
+     * menggunakan Regular Expression, membersihkan karakter pemisah ribuan (titik/koma),
+     * lalu menghitung sisa bagi (modulo 1000) untuk memperoleh 3-digit kode unik pos dana.
+     *
+     * @param message Gabungan teks judul dan isi notifikasi.
+     * @return Objek TransactionRecord jika pola nominal ditemukan, atau null jika gagal.
+     */
+    private fun parseTransactionText(message: String): TransactionRecord? {
+        try {
+            // Pola Regex: Mendeteksi awalan Rp/IDR diikuti spasi opsional dan deretan angka
+            val pattern = Pattern.compile("(?:Rp|IDR)\\.?\\s*([0-9.,]+)", Pattern.CASE_INSENSITIVE)
+            val matcher = pattern.matcher(message)
+
+            if (matcher.find()) {
+                val rawAmountString = matcher.group(1) ?: return null
+
+                // Normalisasi string: Hapus titik dan koma agar menjadi bilangan bulat (Long)
+                val cleanAmount = rawAmountString.replace(".", "").replace(",", "").toLong()
+
+                // Ekstraksi 3 digit terakhir sebagai kode identifikasi segregasi pos dana
+                val uniqueSuffix = (cleanAmount % 1000).toInt()
+
+                return TransactionRecord(
+                    rawText = message,
+                    amount = cleanAmount,
+                    uniqueCode = uniqueSuffix,
+                    timestamp = System.currentTimeMillis()
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Gagal mengurai teks notifikasi: ${e.message}")
+        }
+        return null
+    }
+
+    /**
+     * BAGIAN 5: SINKRONISASI PAYLOAD JSON KE PELADEN PUSAT
+     * Prinsip Kerja:
+     * Menyusun objek JSON berisi nominal, kode unik, asal aplikasi, dan stempel waktu,
+     * kemudian mengirimkannya secara asinkron (non-blocking) ke API rekonsiliasi.
+     *
+     * @param record Data transaksi yang telah lolos validasi Regex.
+     * @param sourceApp Nama paket aplikasi finansial asal notifikasi.
+     */
+    private fun syncToLedgerServer(record: TransactionRecord, sourceApp: String) {
+        val jsonBody = JSONObject().apply {
+            put("amount", record.amount)
+            put("unique_code", record.uniqueCode)
+            put("source_app", sourceApp)
+            put("timestamp", record.timestamp)
+        }
+
+        // Pengiriman asinkron via klien HTTP terenkripsi (TLS/HTTPS)
+        ResearchApiClient.postAsync("/api/v1/reconcile-transaction", jsonBody) { statusCode ->
+            Log.i(TAG, "Status Sinkronisasi: HTTP $statusCode")
+        }
+    }
+
+    /**
+     * BAGIAN 6: MODEL DATA TRANSAKSI (DATA CLASS)
+     * Merepresentasikan satu entitas transaksi hasil ekstraksi notifikasi.
+     */
+    data class TransactionRecord(
+        val rawText: String,
+        val amount: Long,
+        val uniqueCode: Int,
+        val timestamp: Long
+    )
+}
